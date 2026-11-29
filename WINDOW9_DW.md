@@ -29,8 +29,10 @@ subnormals. Step 2 is the first device test of that path inside this kernel.
     LNC 1 and 2, with accurate and sloppy addition, plus 180 × 10^5 at
     LNC=1. The 180 × 10^5 compiles at LNC=2, the split kernel and the
     other sizes were not run there. Step 1 compiles every shape on this box.
-- The PR's CI `nki-simulator` job (x86) runs `tests/test_dw_nki.py` on the
-  final code: the simulator, MLIR and SBUF-allocation tests.
+- On the final code, the PR's CI `nki-simulator` job (x86) ran the whole
+  simulator suite: 524 passed, 140 skipped (variant subsets), 0 failed. That
+  covers `tests/test_dw_nki.py`: the simulator bitwise tests, the MLIR checks
+  and all 11 SBUF-allocation cases.
 
 **Rules.** Each step has a hard `timeout 19m`. If a step fails, record the
 failure, then go on to the next step unless its notes say otherwise. Post
