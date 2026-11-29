@@ -154,11 +154,13 @@ NEURON_LOGICAL_NC_CONFIG=2 timeout 10m python scripts/dw_accuracy.py --backend n
   --sizes 3,5,9,12,15,36,144,180,240,360 | tee ~/w9/s4_accuracy_inv.md
 ```
 
-The seed is fixed. If step 2 passed, the dw columns must equal the CPU
-table below digit for digit: the CPU and device results are the same bits,
-and the other columns are host arms. This is the CPU table, from
+The seed is fixed. If step 2 passed, the dw columns must equal a CPU run of
+the same command digit for digit (diff below): the device and CPU results
+are the same bits, and the other columns are host arms. For reference, this
+is the CPU table from the PR, from
 `python scripts/dw_accuracy.py --rows 8 --sizes 3,4,5,8,9,12,15,16,32,36,64,128,144,180,240,256,360,512`
-(worst of 8 rows):
+(worst of 8 rows; that size order draws different inputs, so it differs from
+step 4's numbers by a few tenths):
 
 | N | dw accurate | dw sloppy | host fp64 | fp32 torch |
 |---|---|---|---|---|
@@ -175,9 +177,8 @@ and the other columns are host arms. This is the CPU table, from
 | 256 | 47.8 | 47.7 | 52.3 | 23.2 |
 | 360 | 47.5 | 47.5 | 52.1 | 23.0 |
 
-The `--sizes` order of step 4 differs from this run, so the inputs differ
-(one RNG stream). Compare against a CPU run of the same command without
-`--backend nki`, which takes under a minute on the host:
+The CPU run of step 4's command (no `--backend nki`) takes under a minute on
+the host:
 
 ```bash
 python scripts/dw_accuracy.py --rows 8 --sizes 3,5,9,12,15,36,144,180,240,360,128,256 | tee ~/w9/s4_accuracy_cpu.md
@@ -187,7 +188,7 @@ diff <(cut -d'|' -f2-4 ~/w9/s4_accuracy_cpu.md) <(cut -d'|' -f2-4 ~/w9/s4_accura
 ## Step 5: bench at LNC=2, accurate addition (5a about 6 min, 5b about 10 min)
 
 Step 5 runs in two parts because the first call at B = 10^5 compiles the
-kernel at that shape. Step 1 gives the compile time at that shape on this box; this step
+kernel at that shape (step 1 gives the compile time on this box). This step
 compiles the auto kernel, the split kernel and the fp32 Bluestein path.
 
 ```bash
