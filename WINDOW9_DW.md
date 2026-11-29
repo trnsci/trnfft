@@ -10,19 +10,27 @@ The only other `tensor_scalar` in the kernel was the Veltkamp constant 4097,
 which window 8 could not have caught if it were mis-rounded (a split that is
 off still gives the same final bits). E0 (trnsci/trnsci#169) found VectorE and
 GpSimd `tensor_scalar` multiplies RN, and ScalarE RN except that it flushes
-subnormals. Step 1 is the first device test of that path inside this kernel.
+subnormals. Step 2 is the first device test of that path inside this kernel.
 
-**Checked before the window (CPU, nki 0.7.0 and neuronx-cc 2.28.7631 in a
-linux/amd64 container):**
-- `nki.simulate` equals the CPU reference bit for bit at LNC=1 and LNC=2 for
-  the 17 mixed sizes and the batch tails (`tests/test_dw_nki.py`), and at
-  144 and 180 × B = 10^4.
-- The MLIR verifies.
-- NKI's SBUF allocator fits every one of the 124 non-power-of-two sizes at
-  its largest layout without falling back to neuronx-cc allocation.
-- A full NEFF compile passes for every kernel shape this runbook runs: 144
-  and 180 at B = 1, 128, 10^4 and 10^5, at LNC 1 and 2, with accurate and
-  sloppy addition, plus the split kernel.
+**Checked before the window (CPU):**
+- Locally: the CPU test suite, including the mpmath accuracy tests at the
+  mixed sizes, the bitwise pin of the constant products to DWTimesDW, and
+  power-of-two bits unchanged from `main`.
+- In a linux/amd64 container with nki 0.7.0 and neuronx-cc 2.28.7631 (an
+  emulated run, before the container work moved to CI and this box):
+  - `nki.simulate` equals the CPU reference bit for bit at LNC=1 and
+    LNC=2 for the 17 mixed sizes and the batch tails, and at 144 and
+    180 × B = 10^4;
+  - the MLIR verifies;
+  - NKI's SBUF allocator fits all 124 non-power-of-two lengths at their
+    largest layout, with no fallback to neuronx-cc allocation;
+  - a full NEFF compile passed for 30 of the shapes this runbook launches:
+    144 at B = 1, 128, 10^4 and 10^5, and 180 at B = 1, 128 and 10^4, at
+    LNC 1 and 2, with accurate and sloppy addition, plus 180 × 10^5 at
+    LNC=1. The 180 × 10^5 compiles at LNC=2, the split kernel and the
+    other sizes were not run there. Step 1 compiles every shape on this box.
+- The PR's CI `nki-simulator` job (x86) runs `tests/test_dw_nki.py` on the
+  final code: the simulator, MLIR and SBUF-allocation tests.
 
 **Rules.** Each step has a hard `timeout 19m`. If a step fails, record the
 failure, then go on to the next step unless its notes say otherwise. Post
@@ -43,11 +51,40 @@ neuron-ls | head -20
 Expected: radices `[4, 4, 3, 3]` and `[4, 3, 3, 5]`. Record the versions of
 neuronx-cc, torch-neuronx, nki and the runtime.
 
-## Step 1: bitwise on the device at LNC=2 (two runs, about 10 min each)
+## Step 1: compile check, no device needed (three runs, about 5, 10 and 3 min)
+
+```bash
+timeout 19m python scripts/dw_compile_check.py --sizes 144,180 --batches 1,128,10000 \
+  --lnc 1,2 --add accurate,sloppy --split --jobs 4 --max-minutes 15 2>&1 | tee ~/w9/s1_compile_small.log
+timeout 19m python scripts/dw_compile_check.py --sizes 144,180 --batches 100000 \
+  --lnc 1,2 --add accurate,sloppy --split --jobs 4 --max-minutes 15 2>&1 | tee ~/w9/s1_compile_large.log
+timeout 19m python scripts/dw_compile_check.py --sizes 3,5,12,360,3125,4000 --batches 128 \
+  --lnc 2 --add accurate --jobs 4 --max-minutes 10 2>&1 | tee -a ~/w9/s1_compile_small.log
+```
+
+This compiles every kernel shape the bench steps launch, plus a sample of
+the test sizes. Each shape runs trace → MLIR → BIR (with NKI's SBUF
+allocator, fallback off) → neuronx-cc → NEFF, and the script prints OK or
+FAIL with times. The runs cover 30 + 10 shapes for 144 and 180 (the split
+kernel included) and 6 other sizes.
+It runs on the host CPU, so it can go before the device tests.
+
+In the emulated container, the B = 10^5 compiles took 1–4 min each and the
+others 5–20 s; native x86 should be faster. If B = 10^5 shapes are skipped
+for time, rerun them with `--jobs 8`.
+
+**Pass:** every shape OK.
+- **An `Out of memory in sbuf` FAIL:** record the shape. That size cannot run
+  as built, so drop it from steps 2–7. A narrower chunk is the fix, after
+  the window.
+- **Any other FAIL:** record the error tail and go on. The tests at that
+  shape will show whether the eager path compiles it differently.
+
+## Step 2: bitwise on the device at LNC=2 (two runs, about 10 min each)
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 timeout 19m pytest tests/test_dw_neuron.py -v -m neuron -s -k mixed \
-  2>&1 | tee ~/w9/s1_lnc2_mixed.log
+  2>&1 | tee ~/w9/s2_lnc2_mixed.log
 ```
 
 The run has 41 tests:
@@ -65,7 +102,7 @@ The run has 41 tests:
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 timeout 19m pytest tests/test_dw_neuron.py -v -m neuron -s -k "not mixed" \
-  2>&1 | tee ~/w9/s1_lnc2_pow2.log
+  2>&1 | tee ~/w9/s2_lnc2_pow2.log
 ```
 
 Its `test_lnc_digest` line must equal window 8's:
@@ -91,16 +128,16 @@ Its `test_lnc_digest` line must equal window 8's:
 - **3 and 5 pass, but larger sizes fail:** a twiddled radix-3 or radix-5
   stage is the cause, or the layout is.
 
-In either case the power-of-two route is unaffected. Go on with steps 2
-and 3 so the failure is characterised, and skip the bench for the failing
+In either case the power-of-two route is unaffected. Go on with steps 3
+and 4 so the failure is characterised, and skip the bench for the failing
 sizes.
 
-## Step 2: LNC invariance (about 10 min)
+## Step 3: LNC invariance (about 10 min)
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=1 timeout 19m pytest tests/test_dw_neuron.py -v -m neuron -s -k mixed \
-  2>&1 | tee ~/w9/s2_lnc1_mixed.log
-grep -h "test_lnc_digest_mixed" ~/w9/s1_lnc2_mixed.log ~/w9/s2_lnc1_mixed.log
+  2>&1 | tee ~/w9/s3_lnc1_mixed.log
+grep -h "test_lnc_digest_mixed" ~/w9/s2_lnc2_mixed.log ~/w9/s3_lnc1_mixed.log
 ```
 
 Use the same whole-chip slice or physical core as window 8's LNC=1 run.
@@ -108,16 +145,16 @@ Use the same whole-chip slice or physical core as window 8's LNC=1 run.
 **Pass:** 41/41, and the two `test_lnc_digest_mixed` lines are identical.
 Each run also asserts that its digest equals the CPU digest.
 
-## Step 3: accuracy table from device output (about 8 min)
+## Step 4: accuracy table from device output (about 8 min)
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 timeout 19m python scripts/dw_accuracy.py --backend nki --rows 8 \
-  --sizes 3,5,9,12,15,36,144,180,240,360,128,256 | tee ~/w9/s3_accuracy_fwd.md
+  --sizes 3,5,9,12,15,36,144,180,240,360,128,256 | tee ~/w9/s4_accuracy_fwd.md
 NEURON_LOGICAL_NC_CONFIG=2 timeout 10m python scripts/dw_accuracy.py --backend nki --rows 8 --inverse \
-  --sizes 3,5,9,12,15,36,144,180,240,360 | tee ~/w9/s3_accuracy_inv.md
+  --sizes 3,5,9,12,15,36,144,180,240,360 | tee ~/w9/s4_accuracy_inv.md
 ```
 
-The seed is fixed. If step 1 passed, the dw columns must equal the CPU
+The seed is fixed. If step 2 passed, the dw columns must equal the CPU
 table below digit for digit: the CPU and device results are the same bits,
 and the other columns are host arms. This is the CPU table, from
 `python scripts/dw_accuracy.py --rows 8 --sizes 3,4,5,8,9,12,15,16,32,36,64,128,144,180,240,256,360,512`
@@ -138,32 +175,31 @@ and the other columns are host arms. This is the CPU table, from
 | 256 | 47.8 | 47.7 | 52.3 | 23.2 |
 | 360 | 47.5 | 47.5 | 52.1 | 23.0 |
 
-The `--sizes` order of step 3 differs from this run, so the inputs differ
+The `--sizes` order of step 4 differs from this run, so the inputs differ
 (one RNG stream). Compare against a CPU run of the same command without
 `--backend nki`, which takes under a minute on the host:
 
 ```bash
-python scripts/dw_accuracy.py --rows 8 --sizes 3,5,9,12,15,36,144,180,240,360,128,256 | tee ~/w9/s3_accuracy_cpu.md
-diff <(cut -d'|' -f2-4 ~/w9/s3_accuracy_cpu.md) <(cut -d'|' -f2-4 ~/w9/s3_accuracy_fwd.md) && echo DEVICE_EQUALS_CPU
+python scripts/dw_accuracy.py --rows 8 --sizes 3,5,9,12,15,36,144,180,240,360,128,256 | tee ~/w9/s4_accuracy_cpu.md
+diff <(cut -d'|' -f2-4 ~/w9/s4_accuracy_cpu.md) <(cut -d'|' -f2-4 ~/w9/s4_accuracy_fwd.md) && echo DEVICE_EQUALS_CPU
 ```
 
-## Step 4: bench at LNC=2, accurate addition (4a about 6 min, 4b about 10 min)
+## Step 5: bench at LNC=2, accurate addition (5a about 6 min, 5b about 10 min)
 
-Step 4 runs in two parts because the first call at B = 10^5 compiles the
-kernel at that shape. In the container that took 1–4 min per kernel
-(emulated x86; the device host should be faster), and this step compiles the
-auto kernel, the split kernel and the fp32 Bluestein path.
+Step 5 runs in two parts because the first call at B = 10^5 compiles the
+kernel at that shape. Step 1 gives the compile time at that shape on this box; this step
+compiles the auto kernel, the split kernel and the fp32 Bluestein path.
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 timeout 19m python scripts/bench_dw_fft.py --sizes 144,180 --points 0 \
-  --batches 1,128,10000 --reps 20 --max-minutes 15 --json ~/w9/s4a_lnc2_acc.json \
-  | tee ~/w9/s4a_lnc2_acc.md
+  --batches 1,128,10000 --reps 20 --max-minutes 15 --json ~/w9/s5a_lnc2_acc.json \
+  | tee ~/w9/s5a_lnc2_acc.md
 NEURON_LOGICAL_NC_CONFIG=2 timeout 19m python scripts/bench_dw_fft.py --sizes 144,180 --points 0 \
-  --batches 100000 --reps 10 --max-minutes 12 --json ~/w9/s4b_lnc2_acc.json \
-  | tee ~/w9/s4b_lnc2_acc.md
+  --batches 100000 --reps 10 --max-minutes 12 --json ~/w9/s5b_lnc2_acc.json \
+  | tee ~/w9/s5b_lnc2_acc.md
 ```
 
-If 4b skips 180 (it prints a "skipped" line), rerun it alone with
+If 5b skips 180 (it prints a "skipped" line), rerun it alone with
 `--sizes 180`; add `--no-fp32` if the Bluestein arm was the slow part.
 
 The arms are as in window 8:
@@ -191,29 +227,29 @@ Smaller chunks at these sizes (288–480 elements per instruction, against
 512) may cost 10–20 % more per operation. A number well outside these
 ranges is worth a note.
 
-## Step 5: bench at LNC=2, sloppy addition (about 8 min)
+## Step 6: bench at LNC=2, sloppy addition (about 8 min)
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 timeout 19m python scripts/bench_dw_fft.py --sizes 144,180 --points 0 \
   --batches 1,128,10000,100000 --reps 20 --add sloppy --no-fp32 --max-minutes 15 \
-  --json ~/w9/s5_lnc2_sloppy.json | tee ~/w9/s5_lnc2_sloppy.md
+  --json ~/w9/s6_lnc2_sloppy.json | tee ~/w9/s6_lnc2_sloppy.md
 ```
 
 Sloppy addition has 31 % fewer operations at 144 and 29 % fewer at 180 (401
 and 490 ops/pt), at a cost of 0.1 bits.
 
-## Step 6: bench at LNC=1 (about 8 min)
+## Step 7: bench at LNC=1 (about 8 min)
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=1 timeout 19m python scripts/bench_dw_fft.py --sizes 144,180 --points 0 \
   --batches 1,128,10000,100000 --reps 20 --no-split --no-fp32 --max-minutes 15 \
-  --json ~/w9/s6_lnc1_acc.json | tee ~/w9/s6_lnc1_acc.md
+  --json ~/w9/s7_lnc1_acc.json | tee ~/w9/s7_lnc1_acc.md
 ```
 
 **Expected:** about 1.9× slower than LNC=2 at B ≥ 10^4, and the same as
 LNC=2 at B ≤ 128, as for the powers of two. The rows must also be bitwise.
 
-## Step 7: record (5 min)
+## Step 8: record (5 min)
 
 ```bash
 cd ~ && tar czf w9_dw_results.tgz w9/*.log w9/*.md w9/*.json
@@ -221,9 +257,9 @@ cd ~ && tar czf w9_dw_results.tgz w9/*.log w9/*.md w9/*.json
 
 Post a comment on the PR with:
 - versions;
-- the step 1–2 pass counts and the two `test_lnc_digest_mixed` lines;
-- the step 3 table, and whether the device equals the CPU;
-- the bench tables from steps 4a, 4b, 5 and 6, with ns/pt, `kernel/rt`, `e2e/host64`
+- the step 1 compile summary, the step 2–3 pass counts and the two `test_lnc_digest_mixed` lines;
+- the step 4 table, and whether the device equals the CPU;
+- the bench tables from steps 5a, 5b, 6 and 7, with ns/pt, `kernel/rt`, `e2e/host64`
   and split against auto;
 - the go/no-go below.
 

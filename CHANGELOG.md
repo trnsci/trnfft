@@ -32,7 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--no-fp32`, `--max-minutes` (row-start budget for hardware-window steps)
   and `--dry-run` (CPU smoke test). `scripts/dw_accuracy.py`: any 5-smooth
   size (mixed-radix mpmath reference), and `--backend nki` for a table of
-  device output.
+  device output. New `scripts/dw_compile_check.py`: off-device NEFF builds
+  of chosen kernel shapes, with NKI's SBUF allocator and no fallback.
 
 ### Fixed
 
