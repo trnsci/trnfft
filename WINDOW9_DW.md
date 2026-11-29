@@ -18,7 +18,7 @@ linux/amd64 container):**
   the 17 mixed sizes and the batch tails (`tests/test_dw_nki.py`), and at
   144 and 180 × B = 10^4.
 - The MLIR verifies.
-- NKI's SBUF allocator fits every one of the 123 non-power-of-two sizes at
+- NKI's SBUF allocator fits every one of the 124 non-power-of-two sizes at
   its largest layout without falling back to neuronx-cc allocation.
 - A full NEFF compile passes for every kernel shape this runbook runs: 144
   and 180 at B = 1, 128, 10^4 and 10^5, at LNC 1 and 2, with accurate and
@@ -43,7 +43,7 @@ neuron-ls | head -20
 Expected: radices `[4, 4, 3, 3]` and `[4, 3, 3, 5]`. Record the versions of
 neuronx-cc, torch-neuronx, nki and the runtime.
 
-## Step 1: bitwise on the device at LNC=2 (about 10 min)
+## Step 1: bitwise on the device at LNC=2 (two runs, about 10 min each)
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 timeout 19m pytest tests/test_dw_neuron.py -v -m neuron -s -k mixed \
@@ -147,13 +147,24 @@ python scripts/dw_accuracy.py --rows 8 --sizes 3,5,9,12,15,36,144,180,240,360,12
 diff <(cut -d'|' -f2-4 ~/w9/s3_accuracy_cpu.md) <(cut -d'|' -f2-4 ~/w9/s3_accuracy_fwd.md) && echo DEVICE_EQUALS_CPU
 ```
 
-## Step 4: bench at LNC=2, accurate addition (about 12 min)
+## Step 4: bench at LNC=2, accurate addition (4a about 6 min, 4b about 10 min)
+
+Step 4 runs in two parts because the first call at B = 10^5 compiles the
+kernel at that shape. In the container that took 1–4 min per kernel
+(emulated x86; the device host should be faster), and this step compiles the
+auto kernel, the split kernel and the fp32 Bluestein path.
 
 ```bash
 NEURON_LOGICAL_NC_CONFIG=2 timeout 19m python scripts/bench_dw_fft.py --sizes 144,180 --points 0 \
-  --batches 1,128,10000,100000 --reps 20 --max-minutes 15 --json ~/w9/s4_lnc2_acc.json \
-  | tee ~/w9/s4_lnc2_acc.md
+  --batches 1,128,10000 --reps 20 --max-minutes 15 --json ~/w9/s4a_lnc2_acc.json \
+  | tee ~/w9/s4a_lnc2_acc.md
+NEURON_LOGICAL_NC_CONFIG=2 timeout 19m python scripts/bench_dw_fft.py --sizes 144,180 --points 0 \
+  --batches 100000 --reps 10 --max-minutes 12 --json ~/w9/s4b_lnc2_acc.json \
+  | tee ~/w9/s4b_lnc2_acc.md
 ```
+
+If 4b skips 180 (it prints a "skipped" line), rerun it alone with
+`--sizes 180`; add `--no-fp32` if the Bluestein arm was the slow part.
 
 The arms are as in window 8:
 - `dw kernel`: device-resident;
@@ -165,10 +176,9 @@ The arms are as in window 8:
   error there is caught and recorded as nan.
 
 Every row also prints bits and checks that the result equals the reference
-bitwise; at B = 10^5 the CPU reference takes about 20–60 s. `--max-minutes 15`
-stops new rows from starting after 15 min, and the script lists any it
-skipped. If rows are skipped, rerun them in step 6's slot with
-`--batches <skipped>`.
+bitwise; at B = 10^5 the CPU reference takes about 20–60 s. `--max-minutes`
+stops new rows from starting after that many minutes, and the script lists
+any it skipped. Rerun skipped rows with `--batches <skipped>`.
 
 **Expected,** from window 8's rate per operation (2.7–2.9 ns/pt at
 N = 128–256 for 532–572 ops/pt):
@@ -206,14 +216,14 @@ LNC=2 at B ≤ 128, as for the powers of two. The rows must also be bitwise.
 ## Step 7: record (5 min)
 
 ```bash
-tar czf ~/w9_dw_results.tgz -C ~ w9/*.log w9/*.md w9/*.json
+cd ~ && tar czf w9_dw_results.tgz w9/*.log w9/*.md w9/*.json
 ```
 
 Post a comment on the PR with:
 - versions;
 - the step 1–2 pass counts and the two `test_lnc_digest_mixed` lines;
 - the step 3 table, and whether the device equals the CPU;
-- the bench tables from steps 4–6, with ns/pt, `kernel/rt`, `e2e/host64`
+- the bench tables from steps 4a, 4b, 5 and 6, with ns/pt, `kernel/rt`, `e2e/host64`
   and split against auto;
 - the go/no-go below.
 

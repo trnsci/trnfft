@@ -89,6 +89,25 @@ class TestEFT:
                 # normalised: |lo| <= ulp32(hi) / 2
                 assert abs(float(got[1][i])) <= float(np.spacing(np.abs(got[0][i].numpy()))) / 2
 
+    def test_dw_mulc_is_dw_mul_by_the_constant(self):
+        """The constant product (immediates) gives the bits of DWTimesDW with
+        the constant as a tensor operand, within the DWTimesDW bound."""
+        rng = np.random.default_rng(6)
+        x = dw.split_fp64(
+            torch.from_numpy(rng.standard_normal(3000) * 2.0 ** rng.integers(-30, 30, 3000))
+        )
+        xs = dw._split(O, x[0])
+        X = [a + b for a, b in zip(_exact(x[0]), _exact(x[1]), strict=True)]
+        for c in dw._RC.values():
+            got = dw._dw_mulc(O, x, xs, c)
+            hi, lo, sh, sl = (torch.full_like(x[0], v) for v in c)
+            ref = dw._dw_mul(O, x, xs, (hi, lo), (sh, sl))
+            assert _bits_equal(got[0], ref[0]) and _bits_equal(got[1], ref[1])
+            C = Fraction(c.hi) + Fraction(c.lo)
+            for i in range(0, 3000, 7):
+                v = Fraction(float(got[0][i])) + Fraction(float(got[1][i]))
+                assert abs(v - X[i] * C) <= 8 * Fraction(1, 2**48) * abs(X[i] * C)
+
     def test_dw_sub_is_add_of_negation(self):
         rng = np.random.default_rng(4)
         x = dw.split_fp64(torch.from_numpy(rng.standard_normal(2000)))
