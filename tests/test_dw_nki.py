@@ -1,9 +1,10 @@
 """Double-word FFT kernel on CPU (trnfft#172): MLIR verification at trn2
 LNC=1 and LNC=2 (``source_to_mlir(...).verify()``, which ``nki.simulate``
-does not run), and ``nki.simulate`` runs that must equal the CPU reference
-``dw.reference_fft`` bit for bit at LNC=1 and LNC=2, over sizes 2..4096 and
-batch tails. Needs the ``nki`` wheel (Linux x86_64); no device, no
-neuronx-cc."""
+does not run), NKI's SBUF allocation without fallback (MLIR -> BIR), and
+``nki.simulate`` runs that must equal the CPU reference
+``dw.reference_fft`` bit for bit at LNC=1 and LNC=2, over sizes 2..4096
+(powers of two and mixed radix 2^a 3^b 5^c) and batch tails. Needs the
+``nki`` wheel (Linux x86_64); no device, no neuronx-cc."""
 
 from __future__ import annotations
 
@@ -20,6 +21,12 @@ try:
     from nki.compiler.frontend import FrontendKind, source_to_mlir
 except ImportError:
     source_to_mlir = None
+
+try:  # MLIR -> BIR, NKI's own SBUF allocation included (no neuronx-cc)
+    from nki.compiler.ncc_driver import CompileOptions
+    from nki.framework.compiled import compile_kernel_to_nir
+except ImportError:
+    compile_kernel_to_nir = None
 
 
 @pytest.fixture(autouse=True)
@@ -44,12 +51,24 @@ def _bitwise(a: dw.DWComplex, b: dw.DWComplex) -> bool:
 
 # (n, B): every size at a small batch; Rb > 1 rows per partition, several
 # tiles, partial partitions and the LNC=2 split at the larger batches.
-VERIFY_CASES = [(1 << m, 3) for m in range(1, 13)] + [
-    (64, 4096),  # Rb = 32, F = 2048
-    (256, 1000),  # Rb = 8, padded
-    (1024, 300),  # Rb = 2, NT > 1
-    (4096, 256),  # F = 4096, CW = 256, NT = 2
-]
+# Mixed-radix lengths: radix 3 and 5 alone and first (Ns = 1), after radix
+# 2 and 4 (twiddled), the exemplar's 144 = 4 4 3 3 and 180 = 4 3 3 5, and
+# 3125 / 4000 (F > 2048: radix-5 stages at the narrowed chunk width, 8 k
+# ranges at 4000).
+MIXED = [3, 5, 6, 9, 10, 12, 15, 25, 36, 45, 60, 144, 180, 240, 360, 3125, 4000]
+
+VERIFY_CASES = (
+    [(1 << m, 3) for m in range(1, 13)]
+    + [(n, 3) for n in MIXED]
+    + [
+        (64, 4096),  # Rb = 32, F = 2048
+        (256, 1000),  # Rb = 8, padded
+        (1024, 300),  # Rb = 2, NT > 1
+        (4096, 256),  # F = 4096, CW = 256, NT = 2
+        (144, 2000),  # Rb = 8, F = 1152, NT = 2
+        (180, 10000),  # Rb = 8, F = 1440, NT = 10
+    ]
+)
 
 
 KERNELS = sorted(K.KERNEL_NAMES)  # (add, engines)
@@ -77,15 +96,65 @@ def test_dw_kernel_mlir_verifies(n, B, variant, lnc):
     ).verify()
 
 
+# (n, B, lnc): the largest F of the exemplar sizes, and the lengths with the
+# most SBUF per partition (F > 3000: radix 5 at Ns = 625..810, radix 3 at
+# Ns = 1296); 4096 x 256 is the power-of-two configuration the device ran.
+ALLOC_CASES = [
+    (4096, 256, 2),
+    (144, 10000, 1),
+    (144, 10000, 2),
+    (180, 10000, 1),
+    (180, 10000, 2),
+    (360, 1000, 2),
+    (2000, 300, 2),
+    (3125, 300, 2),
+    (3888, 300, 2),
+    (4000, 300, 2),
+    (4050, 300, 2),
+]
+
+
+@pytest.mark.parametrize("n,B,lnc", ALLOC_CASES, ids=lambda v: str(v))
+def test_dw_kernel_allocates_in_sbuf(n, B, lnc, tmp_path):
+    """The MLIR -> BIR pipeline with NKI's SBUF allocator and no fallback to
+    neuronx-cc allocation: an over-full SBUF is an error here (checked with
+    an oversized chunk width), so every case fits on the device. The radix-5
+    butterfly has the most live temporaries (32 chunk tiles; radix 4: 24)."""
+    if compile_kernel_to_nir is None:
+        pytest.skip("nki.framework.compiled.compile_kernel_to_nir not importable")
+    planes, _ = K.pack(dw.to_dw(torch.zeros(B, n, dtype=torch.complex128)), lnc)
+    names = ("xrh", "xrl", "xih", "xil", "tw")
+    arrays = [p.numpy() for p in planes] + [dw.twiddle_table(n).numpy()]
+    opts = CompileOptions(
+        target="trn2", lnc=lnc, nki_alloc_fallback=False, output_path=str(tmp_path / "k.neff")
+    )
+    compile_kernel_to_nir(
+        K.kernel(),
+        inputs=dict(zip(names, arrays, strict=True)),
+        compile_opts=opts,
+        enable_cache=False,
+    )
+
+
 # (2048, 129), (2048, 200) and (256, 1030) need more than 128 partition rows:
 # 128-row tiles (see dw_fft.layout on why no tile straddles row 128).
-SIM_CASES = [(1 << m, 3) for m in range(1, 13)] + [
-    (16, 300),
-    (512, 130),
-    (2048, 129),
-    (2048, 200),
-    (256, 1030),
-]
+SIM_CASES = (
+    [(1 << m, 3) for m in range(1, 13)]
+    + [(n, 3) for n in MIXED]
+    + [
+        (16, 300),
+        (512, 130),
+        (2048, 129),
+        (2048, 200),
+        (256, 1030),
+        (144, 300),  # Rb = 4, padded
+        (180, 130),  # Rb = 2
+        (144, 1030),  # 129 partition rows: two 128-row tiles
+        (180, 1100),
+        (360, 129),
+    ]
+)
+SUBSET = (2, 4, 8, 512, 4096, 3, 5, 144, 180)  # sizes the other variants run
 
 
 @pytest.mark.parametrize("lnc", ["1", "2"])
@@ -93,7 +162,7 @@ SIM_CASES = [(1 << m, 3) for m in range(1, 13)] + [
 @pytest.mark.parametrize("n,B", SIM_CASES, ids=lambda v: str(v))
 def test_dw_kernel_equals_reference_bitwise(n, B, variant, lnc, monkeypatch):
     add, engines = variant
-    if variant != ("accurate", "auto") and (B != 3 or n not in (2, 4, 8, 512, 4096)):
+    if variant != ("accurate", "auto") and (B != 3 or n not in SUBSET):
         pytest.skip("other variants: a subset of sizes (the butterfly code is shared)")
     monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", lnc)
     x = _dw_input(B, n, seed=n + B)
@@ -122,5 +191,8 @@ def test_public_api_under_simulator(monkeypatch):
         yi = dw.fft_dw(z, inverse=True)
         refi = dw.fft_dw(z, inverse=True, backend="reference")
         assert torch.equal(yi, refi)
+        x = _dw_input(3, 180, seed=2)  # mixed radix through the same route
+        assert dw._backend(x, None) == "simulate"
+        assert _bitwise(dw.fft_dw_raw(x), dw.reference_fft(x))
     finally:
         trnfft.set_backend(prev)

@@ -48,7 +48,7 @@ def fft_core(
         return x.clone()
 
     if prec == "dw":
-        # Double-word FFT (trnfft#172): power-of-two N <= 4096, kernel or CPU
+        # Double-word FFT (trnfft#172): N = 2^a 3^b 5^c <= 4096, kernel or CPU
         # reference (same bits); other sizes take the host FP64 "double" route.
         from .dw import supported
 

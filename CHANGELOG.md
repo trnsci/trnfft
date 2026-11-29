@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`precision="dw"` for mixed-radix lengths (#172, #149).** The double-word
+  FFT now runs every N = 2^a 3^b 5^c from 2 to 4096 (136 lengths, among
+  them the plane-wave exemplar's 144 = 2^4 3^2 and 180 = 2^2 3^2 5), not
+  only powers of two. The Stockham plan adds radix-3 and radix-5 stages
+  after the radix-2/4 ones. Their butterflies are the symmetric forms that
+  pair inputs r and R - r: double-word sums and differences, products by the
+  real constants cos(2πj/R) and sin(2πj/R), and multiplications by -i.
+  Each product is a DWTimesDW by a constant that is computed in fp64 and
+  split exactly, applied as fp32 immediates of single-op `tensor_scalar`
+  multiplies (no FMA, no TensorE). It is still one NKI launch in SBUF on
+  the Vector engine, and the CPU reference issues the same fp32 operations
+  in the same order, so it gives the same bits; the simulator checks this at
+  LNC=1 and LNC=2. Twiddles for stage lengths that are not multiples of 4
+  use the same octant reduction, in quarter-turn units. On CPU, against
+  mpmath (worst of 8 rows), it gives 47.7 correct bits at N = 144 and 47.6
+  at 180, against 47.9 at 128 and 47.8 at 256 (`scripts/dw_accuracy.py`).
+  It costs 583 and 694 fp32 operations per point at 144 and 180 (532 at
+  128). Powers of two keep their plan, twiddle table and bits. Other N
+  still take the `"double"` route.
+- `scripts/bench_dw_fft.py`: `--points 0` (fixed batches only), `--no-split`,
+  `--no-fp32`, `--max-minutes` (row-start budget for hardware-window steps)
+  and `--dry-run` (CPU smoke test). `scripts/dw_accuracy.py`: any 5-smooth
+  size (mixed-radix mpmath reference), and `--backend nki` for a table of
+  device output.
+
+### Fixed
+
+- `precision="dw"` inverse: the 1/N scaling is a float64 division (one
+  rounding) rather than a multiplication by 1/N. The result is unchanged for
+  powers of two.
+
 ## [0.30.0] - 2026-11-28
 
 ### Added

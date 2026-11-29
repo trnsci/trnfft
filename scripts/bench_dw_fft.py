@@ -19,9 +19,19 @@ A ratio < 1 means the double-word arm wins. Also prints correct bits of the
 kernel output against host fp64 (a fast sanity check; the mpmath table is
 scripts/dw_accuracy.py) and whether it equals the CPU reference bit for bit.
 
+Sizes: any length the double-word FFT runs (2^a 3^b 5^c up to 4096). For
+the mixed-radix exemplar sizes, fixed batches only:
+  --sizes 144,180 --points 0 --batches 1,128,10000,100000
+
+--max-minutes stops starting new rows once the run has used that much wall
+time (the hardware-window step budget); skipped rows are listed at the end.
+--no-split / --no-fp32 drop those arms (the split arm was slower at every
+shape in window 8; "fast" fp32 at a non-power-of-two N is Bluestein).
+
 Usage (Trn2, torch-neuronx 2.14+; run at NEURON_LOGICAL_NC_CONFIG=2 and =1):
   python scripts/bench_dw_fft.py [--sizes 4,16,...,4096] [--points 1048576]
       [--batches 1,128] [--reps 20] [--add accurate] [--threads 2,0] [--json out.json]
+      [--no-split] [--no-fp32] [--max-minutes 18]
 """
 
 from __future__ import annotations
@@ -38,24 +48,46 @@ import torch
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes", default=",".join(str(1 << m) for m in range(2, 13)))
-    ap.add_argument("--points", type=int, default=1 << 20, help="B = points / N (plus --batches)")
+    ap.add_argument(
+        "--points", type=int, default=1 << 20, help="B = points / N (plus --batches); 0: none"
+    )
     ap.add_argument("--batches", default="1,128", help="extra fixed batch sizes")
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--add", default="accurate", choices=("accurate", "sloppy"))
     ap.add_argument("--threads", default="2,0", help="host fp64 thread counts (0 = all)")
     ap.add_argument("--no-reference", action="store_true", help="skip the CPU bitwise check")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--no-split", action="store_true", help="skip the engines='split' arm")
+    ap.add_argument("--no-fp32", action="store_true", help="skip the fp32 'fast' device arm")
+    ap.add_argument("--max-minutes", type=float, default=0.0, help="row-start budget (0: none)")
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="CPU smoke test: the reference stands in for the kernel",
+    )
     a = ap.parse_args()
-
-    import torch_neuronx
+    t_start = time.perf_counter()
+    do_split = a.add == "accurate" and not a.no_split
 
     from trnfft import dw
     from trnfft.complex import ComplexTensor
     from trnfft.fft_core import fft_core
     from trnfft.nki import dw_fft as K
 
-    dev = torch.device("neuron")
-    sync = torch_neuronx.synchronize
+    if a.dry_run:  # no device: check the script end to end before a window
+        dev = torch.device("cpu")
+
+        def sync():
+            pass
+
+        def run(x, add, engines="auto"):
+            return dw.reference_fft(x, add)
+    else:
+        import torch_neuronx
+
+        dev = torch.device("neuron")
+        sync = torch_neuronx.synchronize
+        run = K.run
     all_threads = torch.get_num_threads()
     threads = [int(t) or all_threads for t in a.threads.split(",")]
 
@@ -88,20 +120,27 @@ def main() -> int:
     cols += ["host64 rt", "fp32 dev", "e2e/host64", "kernel/rt", "bits", "bitwise", "split == auto"]
     print("| " + " | ".join(cols) + " |   (ms; ns/pt in parentheses)")
     print("|---" * len(cols) + "|")
-    rows = []
+    rows, skipped = [], []
     for n in (int(v) for v in a.sizes.split(",")):
-        batches = sorted({max(1, a.points // n)} | {int(b) for b in a.batches.split(",")})
-        for B in batches:
+        if not dw.supported(n):
+            raise SystemExit(f"N={n}: not a double-word size (2^a 3^b 5^c in [2, 4096])")
+        batches = {int(b) for b in a.batches.split(",") if b}
+        if a.points > 0:
+            batches.add(max(1, a.points // n))
+        for B in sorted(batches):
+            if a.max_minutes and time.perf_counter() - t_start > 60 * a.max_minutes:
+                skipped.append((n, B))
+                continue
             rng = np.random.default_rng(n * 7 + B)
             z = torch.from_numpy(rng.standard_normal((B, n)) + 1j * rng.standard_normal((B, n)))
             x = dw.to_dw(z)
             xd = x.to(dev)
             pts = B * n
             r = {"N": n, "B": B}
-            r["dw kernel"] = median_ms(lambda: K.run(xd, a.add))
-            if a.add == "accurate":
-                r["dw split"] = median_ms(lambda: K.run(xd, a.add, engines="split"))
-                ys = dw.DWComplex(*(t.to("cpu") for t in K.run(xd, a.add, engines="split")))
+            r["dw kernel"] = median_ms(lambda: run(xd, a.add))
+            if do_split:
+                r["dw split"] = median_ms(lambda: run(xd, a.add, engines="split"))
+                ys = dw.DWComplex(*(t.to("cpu") for t in run(xd, a.add, engines="split")))
             else:
                 r["dw split"] = float("nan")
             r["dw e2e"] = median_ms(lambda: dw.fft_dw(z, add=a.add), device=False)
@@ -113,9 +152,16 @@ def main() -> int:
             xr = torch.from_numpy(z.real.numpy().astype(np.float32)).to(dev)
             xi = torch.from_numpy(z.imag.numpy().astype(np.float32)).to(dev)
             ct = ComplexTensor(xr, xi)
-            r["fp32 dev"] = median_ms(lambda: fft_core(ct, precision="fast"))
-            y = dw.DWComplex(*(t.to("cpu") for t in K.run(xd, a.add)))
-            if a.add == "accurate":  # the split kernel must give the same bits
+            if a.no_fp32:
+                r["fp32 dev"] = float("nan")
+            else:
+                try:
+                    r["fp32 dev"] = median_ms(lambda: fft_core(ct, precision="fast"))
+                except Exception as e:  # record and keep the window moving
+                    print(f"  fp32 dev N={n} B={B}: {type(e).__name__}: {e}", flush=True)
+                    r["fp32 dev"] = float("nan")
+            y = dw.DWComplex(*(t.to("cpu") for t in run(xd, a.add)))
+            if do_split:  # the split kernel must give the same bits
                 same = all(
                     torch.equal(p.view(torch.int32), q.view(torch.int32)) for p, q in zip(y, ys)
                 )
@@ -130,7 +176,7 @@ def main() -> int:
                     torch.equal(p.view(torch.int32), q.view(torch.int32)) for p, q in zip(y, rf)
                 )
             r["e2e/host64"] = r["dw e2e"] / r[f"host64 t{all_threads}"]
-            best_k = min(r["dw kernel"], r["dw split"]) if a.add == "accurate" else r["dw kernel"]
+            best_k = min(r["dw kernel"], r["dw split"]) if do_split else r["dw kernel"]
             r["kernel/rt"] = best_k / r["host64 rt"]
             rows.append(r)
             cells = []
@@ -148,8 +194,22 @@ def main() -> int:
     if a.json:
         with open(a.json, "w") as f:
             json.dump(
-                {"lnc": K.lnc(), "add": a.add, "threads": all_threads, "rows": rows}, f, indent=1
+                {
+                    "lnc": K.lnc(),
+                    "add": a.add,
+                    "threads": all_threads,
+                    "rows": rows,
+                    "skipped": skipped,
+                },
+                f,
+                indent=1,
             )
+    if skipped:
+        print(
+            f"\nskipped (past --max-minutes {a.max_minutes:g}): "
+            + ", ".join(f"N={n} B={B}" for n, B in skipped)
+        )
+    print(f"wall time {(time.perf_counter() - t_start) / 60:.1f} min")
     best = [r for r in rows if r["e2e/host64"] < 1]
     print(
         "\ncrossover (dw e2e beats host fp64, all threads): "
