@@ -8,7 +8,7 @@ Part of the trnsci scientific computing suite.
 Incorporates neuron-complex-ops (ComplexTensor, NKI dispatch, complex NN layers).
 """
 
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 
 from .api import (
     fft,
