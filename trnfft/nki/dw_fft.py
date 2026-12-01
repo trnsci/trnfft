@@ -3,10 +3,12 @@
 One launch runs the whole transform: every Stockham stage, in SBUF, on
 double-word complex data (four fp32 planes: re_hi, re_lo, im_hi, im_lo).
 
-The kernel runs the reference's own butterfly code (``trnfft.dw._butterfly``)
+The kernel runs the reference's own butterfly code (``trnfft.dw._butterfly``,
+radix 2, 3, 4 and 5)
 through ``_Ops``, which issues one engine instruction per fp32 operation:
-``tensor_tensor`` for add / subtract / multiply and a single-op
-``tensor_scalar`` for the Veltkamp constant. Nothing is fused (VectorE has
+``tensor_tensor`` for add / subtract / multiply and single-op
+``tensor_scalar`` multiplies for the Veltkamp constant and the radix-3 /
+radix-5 butterfly constants. Nothing is fused (VectorE has
 no FMA; the ScalarE fused multiply-add flushes subnormal products and needs
 a per-partition factor, which the twiddles here are not) and TensorE is not
 used (its fp32 products are not correctly rounded). So the result equals
@@ -33,7 +35,15 @@ splits the hi parts once, and passes the planes to the butterfly as
 broadcast views over (rows, groups).
 
 SBUF per partition: 2 x 4 planes x F x 4 bytes (F <= 4096: 128 KiB), plus
-the twiddle chunk (<= 12 KiB at CW = 256) and the chunk temporaries.
+the twiddle chunk and its splits and the chunk temporaries. A twiddled
+radix-5 butterfly has the most live temporaries (32 chunk tiles, against 24
+for radix 4); every supported length still allocates in SBUF under NKI's
+allocator (``test_dw_nki.py::test_dw_kernel_allocates_in_sbuf``).
+
+Lengths: every n = 2^a 3^b 5^c in [2, 4096] (``dw.plan``). Radix-3 and
+radix-5 stages run the same way; their butterfly constants are fp32
+immediates of single-op ``tensor_scalar`` multiplies, like the Veltkamp
+constant (VectorE and GpSimd ``tensor_scalar`` multiply is RN, E0).
 """
 
 from __future__ import annotations
@@ -61,17 +71,25 @@ KERNEL_DTYPES = {
 
 
 def chunk_width(F: int) -> int:
-    """Elements per partition per chunk: 512, or 256 at F = 4096 (SBUF)."""
+    """Elements per partition per chunk: 512, or 256 at F > 2048 (SBUF)."""
     return 512 if F <= 2048 else 256
 
 
+def _divisor_at_most(m: int, cap: int) -> int:
+    """The largest divisor of m that is <= cap (cap >= 1)."""
+    return max(d for d in range(1, min(m, cap) + 1) if m % d == 0)
+
+
 def chunks(Rb: int, G: int, Ns: int, CW: int) -> tuple[int, int, int]:
-    """(rc, gc, kc): chunk extents over (rows, groups, k), rc gc kc <= CW."""
+    """(rc, gc, kc): chunk extents over (rows, groups, k), each dividing its
+    extent, rc gc kc <= CW. For powers of two these are (1, 1, CW),
+    (1, CW / Ns, Ns) or (min(Rb, CW / (G Ns)), G, Ns), as before; for other
+    lengths the largest divisor under the same cap."""
     if Ns >= CW:
-        return 1, 1, CW
+        return 1, 1, _divisor_at_most(Ns, CW)
     if G * Ns >= CW:
-        return 1, CW // Ns, Ns
-    return min(Rb, CW // (G * Ns)), G, Ns
+        return 1, _divisor_at_most(G, CW // Ns), Ns
+    return _divisor_at_most(Rb, CW // (G * Ns)), G, Ns
 
 
 def layout(B: int, n: int, nprog: int = 1) -> tuple[int, int, int]:
@@ -87,6 +105,7 @@ def layout(B: int, n: int, nprog: int = 1) -> tuple[int, int, int]:
     lost its rows from 128 on (they came back zero), so that layout is never
     generated."""
     rb_max = max(1, F_TARGET // n)
+    rb_max = 1 << (rb_max.bit_length() - 1)  # a power of two (it is one for n = 2^m)
     rows_pp = -(-B // PMAX)  # rows per partition at full partition use
     Rb = 1
     while Rb < min(rows_pp, rb_max):
@@ -172,7 +191,7 @@ if HAS_NKI:
         dv = [d.reshape((P, Rb, G, R * Ns)) for d in dst]
         rc, gc, kc = chunks(Rb, G, Ns, CW)
         o = _Ops((P, rc, gc, kc), split=split)
-        for ik in range(Ns // kc):  # static: at most 4 k ranges (Ns = 1024, kc = 256)
+        for ik in range(Ns // kc):  # static: at most 6 k ranges (n = 3888: Ns = 1296, kc = 216)
             k0 = ik * kc
             w = ws = None
             if Ns > 1:

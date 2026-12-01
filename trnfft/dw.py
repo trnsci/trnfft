@@ -24,19 +24,29 @@ Building blocks (all FMA-free, one fp32 operation per step):
   product a normalised DWTimesDW, each sum a double-word addition of the
   selected kind (``add="accurate"`` or ``"sloppy"``).
 
-Algorithm: a Stockham autosort FFT of power-of-two length n = 2^m,
-2 <= n <= 4096, decimation in time, radix 4 (with one leading radix-2 stage
-when m is odd). Stage (R, Ns) reads the data as (R G, Ns) and writes it as
-(G, R Ns), G = n / (R Ns):
+Algorithm: a mixed-radix Stockham autosort FFT of length n = 2^a 3^b 5^c,
+2 <= n <= 4096 (every 5-smooth length), decimation in time. The stages are
+radix 4 (with one leading radix-2 stage when a is odd), then radix 3, then
+radix 5; a power of two runs exactly the radix-2/4 plan it always had.
+Stage (R, Ns) reads the data as (R G, Ns) and writes it as (G, R Ns),
+G = n / (R Ns):
 
     a_r[g, k] = x[(r G + g) Ns + k]                      r = 0 .. R-1
     b_r       = a_r * w^(r k),  w = exp(-2 pi i / (R Ns))  (skipped when Ns = 1)
-    y[g, q Ns + k] = sum_r b_r exp(-2 pi i q r / R)       (adds, subtracts, *(-i))
+    y[g, q Ns + k] = sum_r b_r exp(-2 pi i q r / R)
+
+The radix-2 and radix-4 butterflies are adds, subtracts and *(-i). The
+radix-3 and radix-5 butterflies are the symmetric (Winograd-style) forms
+that pair b_r with b_(R-r): sums and differences, products of those by the
+real constants cos(2 pi j / R) and sin(2 pi j / R) (a double-word times a
+double-word constant, the constant applied with one fp32 multiply by an
+immediate per product, as the Veltkamp constant is), and *(-i). The
+constants are computed in float64 like the twiddles and split exactly.
 
 The output of a stage is already the input layout of the next one, so there
 is no permutation. The inverse transform is the forward one on swapped
 (re, im) parts, ``ifft(x) n = swap(fft(swap(x)))``, which is exact; the 1/n
-is a power of two.
+is applied in float64 on the host (exact for a power of two).
 
 Twiddles: computed on the host in float64 with an octant reduction (exact
 zeros, ones and symmetries), then split exactly into ``hi = RN32(w)``,
@@ -275,6 +285,119 @@ def _csub(o, x, y, mode, out=None):
     return re + im
 
 
+class RadixConst(NamedTuple):
+    """A real double-word constant of the radix-3 / radix-5 butterflies, as
+    Python floats (exact fp32 values): ``hi + lo`` is the double-word of the
+    float64 value, ``(sh, sl)`` the Veltkamp split of ``hi``."""
+
+    hi: float
+    lo: float
+    sh: float
+    sl: float
+
+
+def _radix_const(v: float) -> RadixConst:
+    """The exact double-word split of float64 ``v`` (as the twiddles), and
+    the Veltkamp split of its hi part in fp32 (numpy fp32 is IEEE RN, so the
+    split is the one the device would compute)."""
+    f = np.float32
+    hi = f(v)
+    lo = f(np.float64(v) - np.float64(hi))
+    c = f(SPLITTER) * hi
+    d = c - hi
+    sh = c - d
+    return RadixConst(float(hi), float(lo), float(sh), float(hi - sh))
+
+
+def _radix_consts() -> dict[str, RadixConst]:
+    c3, s3 = _cis(np.arange(3), 3)
+    c5, s5 = _cis(np.arange(5), 5)
+    return {
+        "s3": _radix_const(s3[1]),  # sin(2 pi / 3) = sqrt(3) / 2 (cos = -1/2 is exact)
+        "c51": _radix_const(c5[1]),  # cos(2 pi / 5)
+        "c52": _radix_const(c5[2]),  # cos(4 pi / 5)
+        "s51": _radix_const(s5[1]),  # sin(2 pi / 5)
+        "s52": _radix_const(s5[2]),  # sin(4 pi / 5)
+    }
+
+
+def _dw_mulc(o, x, xs, c: RadixConst):
+    """x * c for double-word x = (hi, lo), xs = split(x.hi), and a constant
+    c: ``_dw_mul`` with the constant's planes as fp32 immediates (``mulc``),
+    the same operations in the same order. 16 ops given the split."""
+    p = o.mulc(x[0], c.hi)
+    t = o.sub(p, o.mulc(xs[0], c.sh))
+    t = o.sub(t, o.mulc(xs[1], c.sh))
+    t = o.sub(t, o.mulc(xs[0], c.sl))
+    e = o.sub(o.mulc(xs[1], c.sl), t)
+    tl1 = o.mulc(x[0], c.lo)
+    tl2 = o.mulc(x[1], c.hi)
+    cl2 = o.add(tl1, tl2)
+    cl3 = o.add(e, cl2)
+    return _fast_two_sum(o, p, cl3)
+
+
+def _cscale(o, x, cs):
+    """[x * c for c in cs]: a double-word complex x times real double-word
+    constants, x.hi's splits computed once. Real and imaginary parts are
+    independent products (c is real), on the re / im chains."""
+    ore, oim = o.part(0), o.part(1)
+    rs, is_ = _split(ore, x[0]), _split(oim, x[2])
+    out = []
+    for c in cs:
+        out.append(_dw_mulc(ore, x[0:2], rs, c) + _dw_mulc(oim, x[2:4], is_, c))
+    return out
+
+
+def _out_mi(o, m, s, mode, y_minus, y_plus):
+    """y_minus = m - i s and y_plus = m + i s for double-word complex m, s:
+    -i s = (s.im, -s.re), so adds and subtracts only."""
+    ore, oim = o.part(0), o.part(1)
+    _dw_add(ore, m[0:2], s[2:4], mode, y_minus[0:2])
+    _dw_sub(oim, m[2:4], s[0:2], mode, y_minus[2:4])
+    _dw_sub(ore, m[0:2], s[2:4], mode, y_plus[0:2])
+    _dw_add(oim, m[2:4], s[0:2], mode, y_plus[2:4])
+
+
+def _radix3(o, b, y, mode):
+    """Forward 3-point DFT, w = exp(-2 pi i / 3) = -1/2 - i sqrt(3)/2:
+    y0 = b0 + t,  y1 = m - i s,  y2 = m + i s,  with t = b1 + b2,
+    m = b0 - t / 2 (an exact halving) and s = sin(2 pi / 3) (b1 - b2)."""
+    t = _cadd(o, b[1], b[2], mode)
+    d = _csub(o, b[1], b[2], mode)
+    _cadd(o, b[0], t, mode, y[0])
+    ore, oim = o.part(0), o.part(1)
+    h = (ore.mulc(t[0], 0.5), ore.mulc(t[1], 0.5), oim.mulc(t[2], 0.5), oim.mulc(t[3], 0.5))
+    m = _csub(o, b[0], h, mode)
+    (s,) = _cscale(o, d, (_RC["s3"],))
+    _out_mi(o, m, s, mode, y[1], y[2])
+
+
+def _radix5(o, b, y, mode):
+    """Forward 5-point DFT, with t1 = b1 + b4, t2 = b2 + b3, t3 = b1 - b4,
+    t4 = b2 - b3, c_j = cos(2 pi j / 5), s_j = sin(2 pi j / 5):
+
+        y0 = b0 + (t1 + t2)
+        m1 = b0 + (c1 t1 + c2 t2),  u1 = s1 t3 + s2 t4,  y1 = m1 - i u1,  y4 = m1 + i u1
+        m2 = b0 + (c2 t1 + c1 t2),  u2 = s2 t3 - s1 t4,  y2 = m2 - i u2,  y3 = m2 + i u2
+
+    t1..t4 come first, so the (twiddled) b1..b4 are dead before any product."""
+    C1, C2, S1, S2 = _RC["c51"], _RC["c52"], _RC["s51"], _RC["s52"]
+    t1 = _cadd(o, b[1], b[4], mode)
+    t2 = _cadd(o, b[2], b[3], mode)
+    t3 = _csub(o, b[1], b[4], mode)
+    t4 = _csub(o, b[2], b[3], mode)
+    _cadd(o, b[0], _cadd(o, t1, t2, mode), mode, y[0])
+    c1t1, c2t1 = _cscale(o, t1, (C1, C2))
+    c2t2, c1t2 = _cscale(o, t2, (C2, C1))
+    m1 = _cadd(o, b[0], _cadd(o, c1t1, c2t2, mode), mode)
+    m2 = _cadd(o, b[0], _cadd(o, c2t1, c1t2, mode), mode)
+    s1t3, s2t3 = _cscale(o, t3, (S1, S2))
+    s2t4, s1t4 = _cscale(o, t4, (S2, S1))
+    _out_mi(o, m1, _cadd(o, s1t3, s2t4, mode), mode, y[1], y[4])
+    _out_mi(o, m2, _csub(o, s2t3, s1t4, mode), mode, y[2], y[3])
+
+
 def _butterfly(o, a, w, ws, y, mode):
     """One forward Stockham butterfly. ``a``: R double-word complex inputs
     (4-tuples), ``w`` / ``ws``: the R - 1 twiddles and their hi splits (None
@@ -284,6 +407,10 @@ def _butterfly(o, a, w, ws, y, mode):
         b = list(a)
     else:
         b = [a[0]] + [_cmul(o, a[r], w[r - 1], ws[r - 1], mode) for r in range(1, R)]
+    if R == 3:
+        return _radix3(o, b, y, mode)
+    if R == 5:
+        return _radix5(o, b, y, mode)
     if R == 2:
         _cadd(o, b[0], b[1], mode, y[0])
         _csub(o, b[0], b[1], mode, y[1])
@@ -306,26 +433,45 @@ def _butterfly(o, a, w, ws, y, mode):
 
 
 class Stage(NamedTuple):
-    R: int  # radix (2 or 4)
+    R: int  # radix (2, 3, 4 or 5)
     Ns: int  # size of the sub-transforms already done
     G: int  # n / (R Ns)
     off: int  # column offset of this stage's twiddle block in the table (Ns > 1)
 
 
+def factor(n: int) -> tuple[int, int, int, int]:
+    """(a, b, c, rest) with n = 2^a 3^b 5^c rest, rest coprime to 30."""
+    e = []
+    for p in (2, 3, 5):
+        k = 0
+        while n > 0 and n % p == 0:
+            n //= p
+            k += 1
+        e.append(k)
+    return e[0], e[1], e[2], n
+
+
 def supported(n: int) -> bool:
-    """True for the sizes the double-word FFT runs: powers of two, 2..4096."""
-    return MIN_N <= n <= MAX_N and n & (n - 1) == 0
+    """True for the sizes the double-word FFT runs: 2 <= n <= 4096 with no
+    prime factor above 5 (powers of two, and 5-smooth sizes such as 144 and
+    180)."""
+    return MIN_N <= n <= MAX_N and factor(n)[3] == 1
+
+
+def radices(n: int) -> list[int]:
+    """The radix of each stage: 2 first when the power of two's exponent is
+    odd, then 4s, then 3s, then 5s (powers of two: the original plan)."""
+    a, b, c, _ = factor(n)
+    return ([2] if a % 2 else []) + [4] * (a // 2) + [3] * b + [5] * c
 
 
 def plan(n: int) -> tuple[Stage, ...]:
-    """The stage list of length n: radix 2 first when log2(n) is odd, then
-    radix 4. Twiddle blocks (Ns > 1) are 12 Ns floats each, in stage order."""
+    """The stage list of length n (see ``radices``). Twiddle blocks (Ns > 1)
+    are 4 (R - 1) Ns floats each, in stage order."""
     if not supported(n):
-        raise ValueError(f"double-word FFT: n must be a power of two in [2, 4096]; got {n}")
-    m = n.bit_length() - 1
-    radices = ([2] if m % 2 else []) + [4] * (m // 2)
+        raise ValueError(f"double-word FFT: n must be 2^a 3^b 5^c in [2, 4096]; got {n}")
     stages, Ns, off = [], 1, 0
-    for R in radices:
+    for R in radices(n):
         stages.append(Stage(R, Ns, n // (R * Ns), off))
         if Ns > 1:
             off += 4 * (R - 1) * Ns
@@ -335,24 +481,27 @@ def plan(n: int) -> tuple[Stage, ...]:
 
 def table_size(n: int) -> int:
     """Width of the twiddle table for length n: 4 n floats (the blocks use
-    12 sum(Ns) < 4 n; the rest is zero padding), so the kernel reads n from
-    the table's shape."""
+    4 sum((R - 1) Ns) = 4 (n - 1) at most; the rest is zero padding), so the
+    kernel reads n from the table's shape."""
     plan(n)
     return 4 * n
 
 
 def _cis(j: np.ndarray, N: int) -> tuple[np.ndarray, np.ndarray]:
-    """(cos, sin)(2 pi j / N) in float64 (N a multiple of 4), from the first
-    octant: libm is evaluated only on angles in [0, pi/4], so zeros, ones and
-    +-sqrt(1/2) are exact (no -0.0) and every symmetry of the circle holds
-    bit for bit."""
+    """(cos, sin)(2 pi j / N) in float64, from the first octant: libm is
+    evaluated only on angles in [0, pi/4], so zeros, ones and +-sqrt(1/2) are
+    exact (no -0.0) and every symmetry of the circle that maps the angles
+    2 pi j / N onto each other holds bit for bit. Works in quarter-turn units
+    u = 4 j (angle = (pi / 2) u / N), so any N; for N a multiple of 4 the
+    values are those of the original power-of-two code, bit for bit."""
     m = np.asarray(j, np.int64) % N
-    q = (4 * m) // N  # quadrant
-    r = m - q * (N // 4)  # 0 <= r < N / 4
-    t = np.minimum(r, N // 4 - r)  # octant-reduced index, 0 <= t <= N / 8
-    th = (2.0 * np.pi / N) * t.astype(np.float64)
+    u = 4 * m
+    q = u // N  # quadrant
+    r = u - q * N  # 0 <= r < N, in units of (pi / 2) / N
+    t = np.minimum(r, N - r)  # octant-reduced, 0 <= t <= N / 2
+    th = (2.0 * np.pi / N) * (t.astype(np.float64) / 4.0)  # t / 4 is exact
     ct, st = np.cos(th), np.sin(th)
-    half = 8 * t == N
+    half = 2 * t == N
     ct = np.where(t == 0, 1.0, np.where(half, np.sqrt(0.5), ct))
     st = np.where(t == 0, 0.0, np.where(half, np.sqrt(0.5), st))
     direct = r == t
@@ -377,12 +526,14 @@ def twiddles_fp64(n: int) -> np.ndarray:
     return np.concatenate([b.ravel() for b in out]) if out else np.zeros(0)
 
 
+_RC = _radix_consts()  # the radix-3 / radix-5 butterfly constants
+
 _TABLES: dict[int, torch.Tensor] = {}
 
 
 def twiddle_table(n: int) -> torch.Tensor:
-    """(1, 4 n) float32 host table. Stage block layout (12 Ns floats
-    for radix 4): [r - 1 in 0..2][re_hi, im_hi, re_lo, im_lo][k in 0..Ns-1],
+    """(1, 4 n) float32 host table. Stage block layout (4 (R - 1) Ns
+    floats): [r - 1 in 0..R-2][re_hi, im_hi, re_lo, im_lo][k in 0..Ns-1],
     hi = RN32(w), lo = RN32(w - hi) of the float64 twiddle (hi parts first,
     so the kernel splits them with one instruction per op)."""
     t = _TABLES.get(n)
@@ -414,7 +565,7 @@ def twiddle_table(n: int) -> torch.Tensor:
 
 def _block_twiddles(blk, hs, R):
     """Twiddle 4-tuples (re_hi, re_lo, im_hi, im_lo) and hi splits of one
-    stage from its (3, 4, Ns) block ``blk`` ([r - 1][re_hi, im_hi, re_lo,
+    stage from its (R - 1, 4, Ns) block ``blk`` ([r - 1][re_hi, im_hi, re_lo,
     im_lo][k]) and ``hs`` = split(blk[:, 0:2, :])."""
     w = [(blk[r, 0], blk[r, 2], blk[r, 1], blk[r, 3]) for r in range(R - 1)]
     ws = [((hs[0][r, 0], hs[1][r, 0]), (hs[0][r, 1], hs[1][r, 1])) for r in range(R - 1)]
@@ -520,7 +671,7 @@ def fft_dw_raw(
         raise ValueError(f"add must be one of {ADD_MODES}; got {add!r}")
     n = x.shape[-1]
     if not supported(n):
-        raise ValueError(f"double-word FFT: n must be a power of two in [2, 4096]; got {n}")
+        raise ValueError(f"double-word FFT: n must be 2^a 3^b 5^c in [2, 4096]; got {n}")
     if inverse:
         x = x.swap()
     be = _backend(x, backend)
@@ -549,7 +700,7 @@ def fft_dw(
     y = fft_dw_raw(to_dw(x), inverse, add=add, backend=backend, engines=engines)
     z = y.to_complex128()
     if inverse:
-        z = z * (1.0 / y.shape[-1])  # a power of two: exact
+        z = z / y.shape[-1]  # one float64 rounding (exact for a power of two)
     return z
 
 

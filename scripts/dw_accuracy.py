@@ -12,7 +12,14 @@ exact DFT of them. Arms:
   fp32 torch               torch.fft.fft on complex64
   fp32 trnfft              trnfft "fast" FP32 Cooley-Tukey (pytorch backend)
 
+Sizes: any length the double-word FFT runs (2^a 3^b 5^c up to 4096), e.g.
+``--sizes 3,5,9,12,15,36,144,180,240,360`` for the mixed-radix plan.
+
+``--backend nki`` runs the dw arms through the kernel (on a Trainium device),
+so the table is measured on device output; the other arms stay on the host.
+
 Usage: python scripts/dw_accuracy.py [--rows 4] [--sizes 4,8,...,4096] [--inverse]
+    [--backend reference|nki]
 """
 
 from __future__ import annotations
@@ -30,24 +37,30 @@ from trnfft.complex import ComplexTensor
 
 
 def mp_fft(x, inverse=False, prec=200):
-    """Iterative radix-2 FFT in mpmath (unnormalised), x a list of complex."""
+    """Recursive mixed-radix decimation-in-time FFT in mpmath (unnormalised),
+    x a list of complex, any length (smallest prime factor first; a prime
+    length is a direct DFT). Roots of unity are evaluated at ``prec`` bits."""
     with mpmath.workprec(prec):
-        n = len(x)
-        m = n.bit_length() - 1
         a = [mpmath.mpc(complex(v).real, complex(v).imag) for v in x]
-        rev = [int(bin(i)[2:].zfill(m)[::-1], 2) if m else 0 for i in range(n)]
-        a = [a[r] for r in rev]
         sgn = 1 if inverse else -1
-        L = 2
-        while L <= n:
-            h = L // 2
-            ws = [mpmath.expjpi(sgn * mpmath.mpf(2 * k) / L) for k in range(h)]
-            for s in range(0, n, L):
-                for k in range(h):
-                    u, v = a[s + k], a[s + k + h] * ws[k]
-                    a[s + k], a[s + k + h] = u + v, u - v
-            L *= 2
-        return a
+        roots = {}
+
+        def w(j, L):  # exp(sgn 2 pi i j / L)
+            key = (j % L, L)
+            if key not in roots:
+                roots[key] = mpmath.expjpi(sgn * mpmath.mpf(2 * (j % L)) / L)
+            return roots[key]
+
+        def rec(v):
+            L = len(v)
+            if L == 1:
+                return v
+            p = next(d for d in range(2, L + 1) if L % d == 0)
+            m = L // p
+            subs = [rec(v[r::p]) for r in range(p)]  # p transforms of length m
+            return [mpmath.fsum(w(r * k, L) * subs[r][k % m] for r in range(p)) for k in range(L)]
+
+        return rec(a)
 
 
 def bits(got: np.ndarray, ref) -> float:
@@ -66,11 +79,11 @@ def dw_exact_input(rows, n, rng):
     return d.to_complex128().numpy(), d  # hi + lo is exact in float64
 
 
-def arms(x: np.ndarray, d, inverse: bool):
+def arms(x: np.ndarray, d, inverse: bool, backend: str = "reference"):
     xt = torch.from_numpy(x)
     out = {}
     for add in dw.ADD_MODES:
-        y = dw.fft_dw_raw(d, inverse, add=add, backend="reference").to_complex128().numpy()
+        y = dw.fft_dw_raw(d, inverse, add=add, backend=backend).to_complex128().numpy()
         out[f"dw-{add}"] = y
     f = torch.fft.ifft if inverse else torch.fft.fft
     n = x.shape[-1]
@@ -90,13 +103,14 @@ def main():
     ap.add_argument("--sizes", default=",".join(str(1 << m) for m in range(2, 13)))
     ap.add_argument("--inverse", action="store_true")
     ap.add_argument("--seed", type=int, default=172)
+    ap.add_argument("--backend", default="reference", choices=("reference", "nki"))
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     names = None
     for n in [int(s) for s in a.sizes.split(",")]:
         x, d = dw_exact_input(a.rows, n, rng)
         refs = [mp_fft(list(row), a.inverse) for row in x]
-        res = arms(x, d, a.inverse)
+        res = arms(x, d, a.inverse, a.backend)
         if names is None:
             names = list(res)
             print("| N | " + " | ".join(names) + " |")
