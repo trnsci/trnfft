@@ -40,7 +40,22 @@ jobs:
     # Catches Python-trace-level errors (bad kwargs, dropped ops, shape
     # mismatches) pre-merge without AWS round-trips. MLIR verifier
     # errors remain hardware-only (simulator explicitly skips compile).
+    #
+    # One leg per pinned nki release. The 0.7.0 leg (Neuron SDK 2.33) keeps
+    # the job name "nki-simulator", which is the required status check. The
+    # 0.8.0 leg (SDK 2.34) is the trnsci/trnsci#205 compatibility check.
+    # Before the pin, "nki>=0.3.0" floated to the newest wheel on the Neuron
+    # index, which has been 0.8.0 since 2026-11-30.
+    name: ${{ matrix.check }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nki: "0.7.0"
+            check: nki-simulator
+          - nki: "0.8.0"
+            check: nki-simulator (nki 0.8.0)
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -50,11 +65,11 @@ jobs:
         run: |
           pip install -e ".[dev]"
           pip install --extra-index-url https://pip.repos.neuron.amazonaws.com \
-            "nki>=0.3.0"
+            "nki==${{ matrix.nki }}"
       - name: Run simulator-backed kernel tests
         env:
           TRNFFT_USE_SIMULATOR: "1"
-        run: pytest tests/ -v -m nki_simulator --tb=short --cov=trnfft --cov-report=xml
+        run: pytest tests/ -v -rs -m nki_simulator --tb=short --cov=trnfft --cov-report=xml
       # The NKI kernel bodies only run here (they trace under nki.simulate),
       # so report this job's coverage too; Codecov merges the uploads.
       - name: Upload coverage reports to Codecov
