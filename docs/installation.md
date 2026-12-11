@@ -18,14 +18,14 @@ pip install trnfft[dev]
 To build a Neuron environment from scratch, use the extra that matches the instance:
 
 ```bash
-# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.33+)
+# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.34+)
 pip install "trnfft[torchneuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 
 # Trn1 / PyTorch-XLA lineage
 pip install "trnfft[neuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 ```
 
-`[torchneuron]` pins `torch>=2.14`, `torch-neuronx>=2.14` and `nki>=0.6`
+`[torchneuron]` pins `torch>=2.14`, `torch-neuronx>=2.14` and `nki>=0.8.0`
 (torch-neuronx 2.14 requires Python ≥ 3.12). `[neuron]` is the XLA lineage
 (`torch-neuronx>=2.9`, `nki>=0.3.0`).
 
@@ -36,7 +36,7 @@ on whichever one is installed:
 
 | Lineage | Instances | Stack | Kernel dispatch |
 |---|---|---|---|
-| TorchNeuron (native) | Trn2, Trn3 | Neuron SDK 2.33+, Python ≥ 3.12, `torch` 2.14, `torch-neuronx` 2.14.* | Each kernel is a PyTorch custom op (`torch.ops.trnfft.complex_gemm`, `stockham_radix4_stage`, ...) registered with `torch_neuronx.nki_op`; tensors live on `device="neuron"`. The kernel ops also work inside `torch.compile(backend="neuron")`. Gradients use `torch.library.register_autograd`. |
+| TorchNeuron (native) | Trn2, Trn3 | Neuron SDK 2.34+, Python ≥ 3.12, `torch` 2.14, `torch-neuronx` 2.14.* | Each kernel is a PyTorch custom op (`torch.ops.trnfft.complex_gemm`, `stockham_radix4_stage`, ...) registered with `torch_neuronx.nki_op`; tensors live on `device="neuron"`. The kernel ops also work inside `torch.compile(backend="neuron")`. Gradients use `torch.library.register_autograd`. |
 | PyTorch/XLA | Trn1 (also Inf2) | `torch-neuronx` 2.9 lineage, `torch_xla` | Unchanged: kernels run on the `torch_xla` device, gradients through `torch.autograd.Function`. |
 
 Selection is automatic, on the first kernel launch:

@@ -37,13 +37,13 @@ neuron = [
     "torch-neuronx>=2.9",
 ]
 torchneuron = [
-    # TorchNeuron / native PyTorch (Neuron SDK 2.33+, Trn2/Trn3; torch-neuronx
+    # TorchNeuron / native PyTorch (Neuron SDK 2.34+, NKI 0.8.0+, Trn2/Trn3; torch-neuronx
     # 2.14 itself requires Python >= 3.12). Install with
     # --extra-index-url https://pip.repos.neuron.amazonaws.com. The nki floor
     # also keeps pip off the unrelated `nki` 0.0.1 on public PyPI.
     "torch>=2.14",
     "torch-neuronx>=2.14",
-    "nki>=0.6",
+    "nki>=0.8.0",
 ]
 dev = [
     "pytest>=7.0,<9",  # pytest-benchmark 5.3 breaks on pytest 9 (Function._nodeid)

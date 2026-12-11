@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`[torchneuron]` requires `nki>=0.8.0`** (Neuron SDK 2.34), validated on Trn2 in
+  window 10.5 ([trnsci#205](https://github.com/trnsci/trnsci/issues/205)). SDK 2.33
+  (NKI 0.7.0) is no longer supported on the native path. The `[neuron]` extra (the
+  PyTorch/XLA lineage, Trn1) is unchanged.
+- CI: the `nki-simulator` job runs nki 0.8.0 only; `nki-simulator (nki 0.8.0)` is
+  the required check.
+
 ## [0.31.0] - 2026-12-01
 
 ### Added
