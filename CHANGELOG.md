@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0] — 2026-12-11
+
 ### Changed
 
 - **`[torchneuron]` requires `nki>=0.8.0`** (Neuron SDK 2.34), validated on Trn2 in
