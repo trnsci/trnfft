@@ -41,19 +41,16 @@ jobs:
     # mismatches) pre-merge without AWS round-trips. MLIR verifier
     # errors remain hardware-only (simulator explicitly skips compile).
     #
-    # One leg per pinned nki release. The 0.7.0 leg (Neuron SDK 2.33) keeps
-    # the job name "nki-simulator", which is the required status check. The
-    # 0.8.0 leg (SDK 2.34) is the trnsci/trnsci#205 compatibility check.
-    # Before the pin, "nki>=0.3.0" floated to the newest wheel on the Neuron
-    # index, which has been 0.8.0 since 2026-11-30.
+    # Pinned to nki 0.8.0 (Neuron SDK 2.34), the [torchneuron] floor since
+    # trnsci/trnsci#205. The job name "nki-simulator (nki 0.8.0)" is the
+    # required status check. The nki 0.7.0 (SDK 2.33) leg was dropped with
+    # the floor.
     name: ${{ matrix.check }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - nki: "0.7.0"
-            check: nki-simulator
           - nki: "0.8.0"
             check: nki-simulator (nki 0.8.0)
     steps:

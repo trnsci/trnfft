@@ -35,7 +35,7 @@ NVIDIA has cuFFT, cuBLAS, and native `complex64`. Trainium has none of these. Ev
 ```bash
 pip install trnfft
 
-# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.33+)
+# Trn2/Trn3 with TorchNeuron (native PyTorch, Neuron SDK 2.34+)
 pip install "trnfft[torchneuron]" --extra-index-url https://pip.repos.neuron.amazonaws.com
 
 # Trn1 / PyTorch-XLA lineage
@@ -44,7 +44,7 @@ pip install "trnfft[neuron]" --extra-index-url https://pip.repos.neuron.amazonaw
 
 Kernels dispatch on whichever Neuron PyTorch lineage is installed:
 
-- **TorchNeuron (native)**: Trn2/Trn3, Neuron SDK 2.33+, Python ≥ 3.12,
+- **TorchNeuron (native)**: Trn2/Trn3, Neuron SDK 2.34+, Python ≥ 3.12,
   `torch` 2.14, `torch-neuronx` 2.14.*. Each kernel is a PyTorch custom op
   (`torch.ops.trnfft.*`) on the `neuron` device; no `torch_xla`. Gradients
   flow through `torch.library.register_autograd`.
