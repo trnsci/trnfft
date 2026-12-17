@@ -116,9 +116,10 @@ pytest tests/ -v
 
 The NKI kernels in trnfft are validated against this stack:
 
-Trn2 (trn2.3xlarge) is validated on **Neuron SDK 2.33** with native
-TorchNeuron (`[torchneuron]` extra, see above); v0.23.0 through v0.26.0 were
-validated there. The XLA lineage stack:
+Trn2 (trn2.3xlarge) is validated on **Neuron SDK 2.34** (NKI 0.8.0) with
+native TorchNeuron (`[torchneuron]` extra, see above); v0.32.0 was validated
+there ([trnsci#205](https://github.com/trnsci/trnsci/issues/205)), and v0.23.0
+through v0.26.0 on SDK 2.33. The XLA lineage stack:
 
 | Component | Version |
 |-----------|---------|

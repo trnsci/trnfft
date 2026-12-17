@@ -159,7 +159,7 @@ y = layer(x)
 
 ## Hardware compatibility
 
-NKI kernels are validated on Trn2 (trn2.3xlarge) against **Neuron SDK 2.33** with native TorchNeuron, and on Trn1 against **Neuron SDK 2.29+** on the **Deep Learning AMI Neuron PyTorch 2.9 (Ubuntu 24.04)** AMI (XLA lineage). See [docs/installation.md](https://trnsci.github.io/trnfft/installation/#hardware-compatibility) for the full compatibility matrix.
+NKI kernels are validated on Trn2 (trn2.3xlarge) against **Neuron SDK 2.34** (NKI 0.8.0) with native TorchNeuron, and on Trn1 against **Neuron SDK 2.29+** on the **Deep Learning AMI Neuron PyTorch 2.9 (Ubuntu 24.04)** AMI (XLA lineage). See [docs/installation.md](https://trnsci.github.io/trnfft/installation/#hardware-compatibility) for the full compatibility matrix.
 
 ## Benchmarks
 
@@ -167,7 +167,7 @@ NKI vs PyTorch on the same Trainium instance — see the [benchmarks page](https
 
 ## Status
 
-**v0.26.0** — validated on Trn2 (Neuron SDK 2.33, native TorchNeuron). Correctness releases, upgrade recommended: 0.25.0 fixed GEMM tail tiles that ≤ 0.24.0 dropped silently (small-N DFT-GEMM, bf16 precision modes, `nn.ComplexLinear`, `complex_gemm`); 0.26.0 fixed `irfft` / `hfft` / `irfft2` / `irfftn` using every bin instead of the first `n//2+1` (#105) and float64 FFTs on the NKI path returning inf/NaN (#109). See the [CHANGELOG](CHANGELOG.md).
+**v0.32.0** — validated on Trn2 (Neuron SDK 2.34, NKI 0.8.0, native TorchNeuron; [trnsci#205](https://github.com/trnsci/trnsci/issues/205)). Since 0.26.0: `precision="dw"`, an fp64-class FFT built from fp32 arithmetic on the device, for every N = 2^a 3^b 5^c up to 4096 (0.30.0, 0.31.0); `irfft` on the device without `torch.flip` (0.29.0); and the correctness fixes under [Known issues in earlier releases](#known-issues-in-earlier-releases). See the [CHANGELOG](CHANGELOG.md).
 
 **API coverage** (24 `torch.fft` functions):
 `fft`, `ifft`, `rfft`, `irfft`, `hfft`, `ihfft`, `fft2`, `ifft2`, `rfft2`, `irfft2`, `hfft2`, `ihfft2`, `fftn`, `ifftn`, `rfftn`, `irfftn`, `hfftn`, `ihfftn`, `fftshift`, `ifftshift`, `fftfreq`, `rfftfreq`, `stft`, `istft`. Every transform takes `torch.fft`'s `n` / `s`, `dim` and `norm` arguments with the same meaning (#123). Beyond `torch.fft`: scalar spherical harmonic transforms, `trnfft.sht.SHT` (#148).
